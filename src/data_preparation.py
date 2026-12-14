@@ -21,6 +21,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy import sparse
+from scipy.stats import chi2_contingency
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import make_pipeline
@@ -346,8 +347,6 @@ def coverage_report(frame, columns, leakage=None):
 
 def cramers_v(x, y):
     """V de Cramér com correção de enviesamento (0 = independentes, 1 = associação perfeita)."""
-    from scipy.stats import chi2_contingency
-
     table = pd.crosstab(x, y)
     n, (r, k) = table.to_numpy().sum(), table.shape
     if min(r, k) < 2:
