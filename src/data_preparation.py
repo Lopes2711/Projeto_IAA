@@ -1,46 +1,53 @@
-"""Preparação de dados do projeto ANSR (fase 3 da CRISP-DM).
+"""Preparação de dados do projeto ANSR — fase 3 do CRISP-DM (Data Preparation).
 
-O módulo segue as tarefas da fase:
+O módulo está organizado pelas tarefas da fase:
 
-    1. Configuração        constantes e listas de variáveis
-    2. Limpeza             tabelas de acidentes e de condutores
-    3. Construção          variáveis derivadas (tempo e pessoas envolvidas)
-    4. Integração          divisão temporal e coordenadas em falta
-    5. Seleção             cobertura das variáveis em treino e teste
-    6. Formatação          matrizes para os algoritmos (classe `Task`)
-    7. Perda simulada      usada na fase de Modeling
+    3.2 Limpeza      validate_tables, clean_accidents, clean_drivers
+    3.3 Construção   add_time_features, involvement_features
+    3.5 Formatação   assign_split, fit_geo_centroids, impute_coordinates,
+                     model_frame, make_preprocessor, simulate_missingness
 
-Regra principal: tudo o que aprende parâmetros com os dados (centroides, medianas, categorias, escala)
-é ajustado apenas com o conjunto de treino.
+(A integração, tarefa 3.4, é feita no notebook com `merge` validado.)
+
+Duas regras atravessam tudo:
+
+1. Os dados originais nunca são alterados; problemas de integridade fazem o
+   código falhar em vez de apagar registos em silêncio.
+2. A limpeza e a construção de variáveis são determinísticas; tudo o que
+   aprende parâmetros com os dados (centroides, imputação, categorias,
+   normalização) é ajustado apenas com o conjunto de treino.
 """
-import json
-from dataclasses import dataclass
-from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
-from scipy import sparse
 from scipy.stats import chi2_contingency
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-# ==================================================================================================
-# 1. Configuração
-# ==================================================================================================
-KEY = ["Year_File", "Id. Acidente"]
+# ---------------------------------------------------------------------------
+# Configuração
+# ---------------------------------------------------------------------------
+KEY = ["Year_File", "Id. Acidente"]  # um acidente é único dentro de cada ficheiro anual
 RANDOM_STATE = 42
-TRAIN_FRACTION = 0.70
-MIN_CATEGORY_FREQUENCY = 0.002      # categorias com menos de 0,2% dos registos são agrupadas no one-hot
-MIN_COVERAGE, MAX_DRIFT = 50, 20    # % mínima de valores informativos e deriva máxima treino/teste (p.p.)
+TRAIN_FRACTION = 0.70                # divisão temporal exigida pelo enunciado
+MIN_CATEGORY_FREQUENCY = 0.002       # categorias com < 0,2% dos registos são agrupadas no one-hot
 
-# --- Rótulos e marcadores de ausência -------------------------------------------------------------
-MISSING_MARKERS = {"", "na", "n/a", "null", "none", "nan", "s/d", "sem dados", "-", "nd", "n/d", "não definido",
-                   "nao definido", "desconhecido", "ignorado", "ignorada", "sem informação", "sem informacao"}
+# Rótulos que significam «sem informação» e passam a valor em falta
+MISSING_MARKERS = {"", "na", "n/a", "null", "none", "nan", "s/d", "sem dados", "-", "nd", "n/d",
+                   "não definido", "nao definido", "desconhecido", "ignorado", "ignorada",
+                   "sem informação", "sem informacao"}
 
-# Rótulos que diferem por gralhas ou por mudanças de nomenclatura em 2024 (e não só por maiúsculas/espaços)
+# Cada indicador de vítimas muda de nome consoante o ano; em cada linha só uma variante está preenchida
+VICTIM_COLUMNS = {
+    "mortos": ["Num. Mortos a 30 dias", "VM 30 dias", "VM a 30 dias", "Num. Mortos a 30 dias SUM"],
+    "feridos_graves": ["Num. Feridos graves a 30 dias", "FG a 30 dias", "Num. Feridos graves a 30 dias SUM"],
+    "feridos_ligeiros": ["Num. Feridos ligeiros a 30 dias", "FL a 30 dias", "Num. Feridos ligeiros a 30 dias SUM"],
+}
+OUTCOME_COLUMNS = ["mortos", "feridos_graves", "feridos_ligeiros", "gravidade", "grave_ou_mortal"]
+
+# Correções manuais de rótulos: gralhas e mudanças de nomenclatura de 2024
 LABEL_ALIASES = {
     "Luminosidade": {"Pleno dia": "Em pleno dia", "Sol escandeante": "Sol encandeante"},
     "Entidades Fiscalizadoras": {"GNR": "Guarda Nacional Republicana", "PSP": "Polícia de Segurança Pública", "8.5": np.nan},
@@ -48,301 +55,73 @@ LABEL_ALIASES = {
                   "Com marcas - separadores de sentido e de vias de trânsito":
                       "Com marcas - separadoras de sentido e de vias de trânsito"},
     "Características Tecnicas1": {"Autoestrada com separador": "Auto-estrada", "Outra via com separador": "Outra via"},
-    "Sinais": {"Não aplicável": np.nan},    # até 2023 «sem sinal» era vazio (~47%); em 2024 passa a «Não aplicável»
+    "Sinais": {"Não aplicável": np.nan},  # até 2023 «sem sinal» era vazio (≈ 47%); em 2024 passa a «Não aplicável»
 }
 
-# --- Vítimas: o nome de cada indicador muda com o ano (só uma variante está preenchida) -------------
-VICTIM_COLUMNS = {
-    "mortos": ["Num. Mortos a 30 dias", "VM 30 dias", "VM a 30 dias", "Num. Mortos a 30 dias SUM"],
-    "feridos_graves": ["Num. Feridos graves a 30 dias", "FG a 30 dias", "Num. Feridos graves a 30 dias SUM"],
-    "feridos_ligeiros": ["Num. Feridos ligeiros a 30 dias", "FL a 30 dias", "Num. Feridos ligeiros a 30 dias SUM"],
-}
-OUTCOME_COLUMNS = ["mortos", "feridos_graves", "feridos_ligeiros", "gravidade", "mortal", "grave_ou_mortal"]
+# Colunas categóricas mantidas na tabela de acidentes. As restantes ou são
+# redundantes com a datahora (Dia, Mês, Hora, Dia da Semana) ou são localização
+# livre com cardinalidade elevada (Freguesia, arruamentos, códigos de via),
+# representada por Distrito/Concelho e pelas coordenadas.
+ACCIDENT_CATEGORY_COLUMNS = [
+    "Entidades Fiscalizadoras", "Características Tecnicas1", "Cond Aderência", "Distrito", "Concelho",
+    "Tipos Vias", "Estado Conservação", "Factores Atmosféricos", "Reg Circulação1", "Intersecção Vias",
+    "Localizações", "Luminosidade", "Marca Via", "Natureza", "Obras Arte", "Obstáculos", "Sentidos",
+    "Sinais", "Sinais Luminosos", "Tipo Piso", "Traçado 1", "Traçado 2", "Traçado 3", "Traçado 4",
+    "Via Trânsito", "Desc. Esquema",
+]
 
-# --- Condutores e veículos ------------------------------------------------------------------------
+# Colunas categóricas do condutor e do veículo mantidas na tabela de condutores
+DRIVER_CATEGORY_COLUMNS = [
+    "Tipo Veiculo", "Tipo Serviço", "Licença Condução", "Acções Condutores", "Inf. Comp. a Acções e Manobras",
+    "Tempo Condução Continuada", "Acessórios Condutores", "Inspecção Periódica", "Carga Lotação", "Pneus",
+    "Seguros", "Teste Alcool", "Nomeoutrosfactores", "Certificado Adr", "Veiculo Especial", "Reboque",
+]
+
 INJURY_ORDER = ["Ileso", "Ferido leve", "Ferido grave", "Morto"]
+SEVERITY_ORDER = ["Só feridos ligeiros", "Com feridos graves", "Com mortos", "Sem vítimas"]
 AGE_ORDER = ["<=5", "6-9", "10-14", "15-17", "18-20", "21-24", "25-29", "30-34", "35-39", "40-44", "45-49",
              "50-54", "55-59", "60-64", "65-69", "70-74", ">=75"]
 AGE_MIDPOINT = dict(zip(AGE_ORDER, [3, 7.5, 12, 16, 19, 22.5, 27, 32, 37, 42, 47, 52, 57, 62, 67, 72, 80]))
-VEHICLE_FAMILIES = {"Ligeiro": "ligeiro", "Pesado": "pesado", "Motociclo/ciclomotor": "motociclo|ciclomotor|quadriciclo|triciclo",
-                    "Velocípede": "velocípede", "Outro": "agrícola|industrial|carris|animal"}
-INVOLVEMENT_FLAGS = {"envolve_motociclo": "Motociclo/ciclomotor", "envolve_velocipede": "Velocípede", "envolve_pesado": "Pesado"}
 
-# --- Limites de plausibilidade e caixas geográficas (lat_min, lat_max, lon_min, lon_max) ----------
+# As 17 categorias de veículo (a nomenclatura mudou em 2013) agrupadas em cinco famílias estáveis
+VEHICLE_FAMILIES = {"Ligeiro": "ligeiro", "Pesado": "pesado",
+                    "Motociclo/ciclomotor": "motociclo|ciclomotor|quadriciclo|triciclo",
+                    "Velocípede": "velocípede", "Outro": "agrícola|industrial|carris|animal"}
+INVOLVEMENT_FLAGS = {"envolve_motociclo": "Motociclo/ciclomotor", "envolve_velocipede": "Velocípede",
+                     "envolve_pesado": "Pesado"}
+
+# Caixas geográficas (lat_min, lat_max, lon_min, lon_max) e limites de plausibilidade (DU 4.3 e 4.4)
 MAINLAND_BOX = (36.8, 42.2, -9.7, -6.0)
 ISLAND_BOXES = [(32.3, 33.3, -17.4, -16.2), (36.9, 39.8, -31.4, -24.9)]
 KM_MIN, KM_MAX, VEHICLE_YEAR_MIN = 0.1, 750, 1930
 
-# --- Variáveis candidatas -------------------------------------------------------------------------
-ACCIDENT_CATEGORICAL = [
-    "Natureza", "Tipos Vias", "Luminosidade", "Factores Atmosféricos", "Cond Aderência", "Tipo Piso", "Localizações",
-    "Intersecção Vias", "Traçado 1", "Traçado 2", "Marca Via", "Sinais", "Sinais Luminosos", "Obras Arte", "Obstáculos",
-    "Sentidos", "Reg Circulação1", "Estado Conservação", "Via Trânsito", "Entidades Fiscalizadoras",
-    "Características Tecnicas1", "Distrito"]
-ACCIDENT_NUMERIC = ["vel_local", "km"]
-DERIVED_NUMERIC = [                     # construídas na secção 3 (nunca contêm lesões)
-    "hora_sin", "hora_cos", "mes_sin", "mes_cos", "dia_semana_sin", "dia_semana_cos", "fim_de_semana", "lat", "lon",
-    "n_condutores", "idade_media_condutores", "pct_condutores_masculinos", "idade_veiculo_media", *INVOLVEMENT_FLAGS]
-DRIVER_CATEGORICAL = [
-    "grupo_veiculo", "sexo", "Tipo Veiculo", "Tipo Serviço", "Licença Condução", "Acções Condutores",
-    "Inf. Comp. a Acções e Manobras", "Tempo Condução Continuada", "Acessórios Condutores", "Inspecção Periódica",
-    "Carga Lotação", "Pneus", "Seguros", "Teste Alcool", "Nomeoutrosfactores", "Certificado Adr", "Veiculo Especial", "Reboque"]
-DRIVER_NUMERIC = ["idade_mid", "idade_veiculo"]
-CLUSTER_CATEGORICAL = ["Natureza", "Tipos Vias", "Luminosidade", "Factores Atmosféricos", "Cond Aderência",
-                       "Localizações", "Intersecção Vias", "Tipo Piso"]
 
-# Variáveis que revelam o desfecho: nunca entram nos modelos
-LEAKAGE = {"Teste Alcool": "a categoria «não submetido por lesão ou morte» revela o desfecho"}
-FORBIDDEN = set(OUTCOME_COLUMNS) | {"lesao", "lesao_cod", "n_passageiros", "n_peoes", "ano", "coord_imputada", *LEAKAGE}
-
-# Grupos de variáveis relacionadas que faltam em conjunto (simulação de perda em bloco)
-MISSING_BLOCKS = {
-    "Ambiente": ["Luminosidade", "Factores Atmosféricos", "Cond Aderência", "Tipo Piso"],
-    "Via": ["Tipos Vias", "Localizações", "Intersecção Vias", "Traçado 1", "Traçado 2", "Marca Via", "vel_local"],
-    "Veículos e condutores": ["idade_veiculo_media", "idade_media_condutores", "pct_condutores_masculinos",
-                              "envolve_motociclo", "envolve_velocipede", "envolve_pesado"],
-}
-
-
-# ==================================================================================================
-# 2. Limpeza
-# ==================================================================================================
+# ---------------------------------------------------------------------------
+# Utilitários
+# ---------------------------------------------------------------------------
 def to_number(series):
-    """Texto com vírgula ou ponto decimal -> float (valores inválidos ficam NaN)."""
-    return pd.to_numeric(series.astype("string").str.replace(",", ".", regex=False), errors="coerce").astype("float64")
+    """Texto com vírgula ou ponto decimal → float; os valores inválidos ficam NaN."""
+    text = series.astype("string").str.replace(",", ".", regex=False)
+    return pd.to_numeric(text, errors="coerce").astype("float64")
+
+
+def is_text(series):
+    return pd.api.types.is_string_dtype(series.dtype) or series.dtype == object
 
 
 def clean_labels(series, aliases=None):
-    """Une variantes de maiúsculas/espaços no rótulo mais frequente e converte marcadores de ausência em NaN."""
+    """Uniformiza os rótulos de uma variável categórica.
+
+    1. Remove espaços extra e adota, para cada rótulo que difere apenas em
+       maiúsculas, a grafia mais frequente;
+    2. aplica as correções manuais de `aliases` (gralhas e nomenclatura de 2024);
+    3. converte os marcadores de ausência («s/d», «desconhecido», ...) em NaN.
+    """
     text = series.astype("string").str.strip().str.replace(r"\s+", " ", regex=True)
-    by_frequency = text.value_counts().index.to_series()
-    canonical = by_frequency.groupby(by_frequency.str.casefold()).first()
-    text = text.str.casefold().map(canonical)
-    if aliases:
-        text = text.replace(aliases)
-    return text.mask(text.str.casefold().isin(MISSING_MARKERS))
-
-
-def validate_tables(tables):
-    """Verifica chaves completas, duplicados e pessoas sem acidente. Lança erro em vez de apagar registos."""
-    accident_keys = pd.MultiIndex.from_frame(tables["acidentes"][KEY])
-    rows = []
-    for name, df in tables.items():
-        is_accident_table = name == "acidentes"
-        rows.append({
-            "Tabela": name,
-            "Registos": len(df),
-            "Chaves incompletas": int(df[KEY].isna().any(axis=1).sum()),
-            "Linhas duplicadas": int(pd.util.hash_pandas_object(df, index=False).duplicated().sum()),
-            "Acidentes repetidos": int(df.duplicated(KEY).sum()) if is_accident_table else 0,
-            "Pessoas sem acidente": 0 if is_accident_table else int((~pd.MultiIndex.from_frame(df[KEY]).isin(accident_keys)).sum())})
-    report = pd.DataFrame(rows).set_index("Tabela")
-    if report.drop(columns="Registos").to_numpy().any():
-        raise ValueError(f"Problemas de integridade; inspeciona antes de continuar:\n{report}")
-    return report
-
-
-def classify_coordinates(lat, lon):
-    """Classifica cada par de coordenadas e restitui o sinal da longitude quando é inequívoco.
-
-    Devolve (estado, latitude utilizável, longitude utilizável).
-    """
-    def inside(box, longitude=lon):
-        return lat.between(box[0], box[1]) & longitude.between(box[2], box[3])
-
-    valid = inside(MAINLAND_BOX) | pd.concat([inside(box) for box in ISLAND_BOXES], axis=1).any(axis=1)
-    sign_missing = inside(MAINLAND_BOX, -lon)       # longitude positiva que, com o sinal trocado, cai no continente
-
-    state = pd.Series("Inválida", index=lat.index, dtype="object")
-    state[lat.isna() | lon.isna()] = "Ausente"
-    state[(lat == 0) & (lon == 0)] = "Zero (0, 0)"
-    state[sign_missing] = "Longitude sem sinal"
-    state[valid] = "Válida"
-
-    usable = state.isin(["Válida", "Longitude sem sinal"])
-    return state, lat.where(usable), lon.where(~sign_missing, -lon).where(usable)
-
-
-def harmonise_victims(raw):
-    """Junta as variantes anuais de cada indicador de vítimas e cria a classe de gravidade do acidente."""
-    victims = pd.DataFrame(index=raw.index)
-    for name, columns in VICTIM_COLUMNS.items():
-        block = raw[[c for c in columns if c in raw]].apply(pd.to_numeric, errors="coerce")
-        assert block.notna().sum(axis=1).max() <= 1, f"Mais de uma variante preenchida em {name}"
-        victims[name] = block.bfill(axis=1).iloc[:, 0].astype("float64")
-
-    known = victims.notna().all(axis=1)
-    severity = np.select([victims.mortos > 0, victims.feridos_graves > 0, victims.feridos_ligeiros > 0],
-                         ["Com mortos", "Com feridos graves", "Só feridos ligeiros"], default="Sem vítimas")
-    classes = ["Só feridos ligeiros", "Com feridos graves", "Com mortos", "Sem vítimas"]
-    victims["gravidade"] = pd.Categorical(severity, categories=classes, ordered=True)
-    victims.loc[~known, "gravidade"] = np.nan
-    victims["mortal"] = (victims.mortos > 0).where(known)
-    victims["grave_ou_mortal"] = (victims.mortos + victims.feridos_graves > 0).where(known)
-    return victims
-
-
-def clean_accidents(raw):
-    """Devolve (acidentes limpos, chaves das linhas excluídas). Uma linha por acidente."""
-    stamp = pd.to_datetime(raw["Datahora"].astype("string").str.strip(), format="%Y:%m:%d %H:%M:%S", errors="coerce")
-    misaligned = raw["Dia"].astype("string").eq("Arruamento").fillna(False) | stamp.isna()    # campos deslocados
-
-    out = raw[KEY].copy()
-    out["data_hora"] = stamp
-    out["ano"], out["mes"], out["dia_semana"], out["hora"] = stamp.dt.year, stamp.dt.month, stamp.dt.dayofweek, stamp.dt.hour
-    out["vel_local"] = to_number(raw["Velocidade local"])
-    out["km"] = to_number(raw["Km"]).where(lambda s: s.between(KM_MIN, KM_MAX))
-    out["estado_coord"], out["lat"], out["lon"] = classify_coordinates(to_number(raw["Latitude GPS"]), to_number(raw["Longitude GPS"]))
-    out = out.join(harmonise_victims(raw))
-    for column in [*ACCIDENT_CATEGORICAL, "Concelho"]:
-        out[column] = clean_labels(raw[column], LABEL_ALIASES.get(column))
-
-    # As regiões autónomas só existem em 2023-2024: ficam marcadas para ficarem fora da modelação
-    out["regiao_autonoma"] = out["Distrito"].str.startswith("Ilha", na=False)
-    return out[~misaligned].reset_index(drop=True), raw.loc[misaligned, KEY + ["Datahora"]]
-
-
-def age_group(raw, infer_60_64=False):
-    """Converte os indicadores 0/1 de grupo etário (nomes diferentes por ano) num único rótulo por pessoa.
-
-    Nos condutores de 2010-2022 não existe indicador para 60-64: os registos sem nenhum indicador ativo são desse
-    grupo, e `infer_60_64=True` atribui-lho. Devolve (grupo, foi_inferido).
-    """
-    indicators = raw.filter(regex=r"Gr\.Etario")
-    labels = indicators.columns.str.extract(r"\(([^)]+)\)", expand=False)
-    active = pd.DataFrame({g: indicators.loc[:, labels == g].fillna(0).sum(axis=1) for g in labels.unique()})
-    no_indicator = active.sum(axis=1) == 0
-    group = active.idxmax(axis=1).where(~no_indicator).replace({"Não Def.": np.nan})
-    inferred = no_indicator & infer_60_64
-    return pd.Categorical(group.mask(inferred, "60-64"), categories=AGE_ORDER, ordered=True), inferred.to_numpy()
-
-
-def vehicle_family(category):
-    """Agrupa as 17 categorias de veículo (a nomenclatura mudou em 2013) em cinco famílias estáveis."""
-    text = category.astype("string").str.casefold()
-    family = pd.Series(pd.NA, index=category.index, dtype="string")
-    for name, pattern in VEHICLE_FAMILIES.items():
-        family[text.str.contains(pattern, na=False)] = name
-    return family
-
-
-def clean_drivers(raw):
-    """Um registo por condutor, com variáveis do condutor e do veículo harmonizadas."""
-    group, inferred = age_group(raw, infer_60_64=True)
-    vehicle_year = to_number(raw["Ano matricula"]).where(lambda s: s.between(VEHICLE_YEAR_MIN, raw["Year_File"]))
-
-    out = raw[KEY].copy()
-    out["lesao"] = pd.Categorical(clean_labels(raw["Lesões a 30 dias"]), categories=INJURY_ORDER, ordered=True)
-    out["sexo"] = clean_labels(raw["Sexo"])
-    out["grupo_etario"], out["idade_inferida"] = group, inferred
-    out["idade_mid"] = pd.Series(group.astype("object")).map(AGE_MIDPOINT).astype("float64").to_numpy()
-    out["grupo_veiculo"] = vehicle_family(raw["Categoria Veículos"])
-    out["idade_veiculo"] = raw["Year_File"] - vehicle_year
-    for column in DRIVER_CATEGORICAL:
-        if column not in out:
-            out[column] = clean_labels(raw[column])
-    return out
-
-
-# ==================================================================================================
-# 3. Construção de variáveis
-# ==================================================================================================
-def add_time_features(accidents):
-    """Hora, mês e dia da semana em forma cíclica (23h está perto das 0h) e indicador de fim de semana.
-
-    O ano fica de fora: com a divisão temporal, o teste só contém anos que o treino nunca viu.
-    """
-    accidents = accidents.copy()
-    for name, value, period in [("hora", accidents["hora"], 24), ("mes", accidents["mes"] - 1, 12),
-                                ("dia_semana", accidents["dia_semana"], 7)]:
-        accidents[f"{name}_sin"] = np.sin(2 * np.pi * value / period)
-        accidents[f"{name}_cos"] = np.cos(2 * np.pi * value / period)
-    accidents["fim_de_semana"] = (accidents["dia_semana"] >= 5).astype(float)
-    return accidents
-
-
-def involvement_features(drivers, passengers, pedestrians):
-    """Resume, por acidente, quem esteve envolvido. Não usa lesões (evita leakage).
-
-    As contagens de passageiros e peões ficam disponíveis para o rastreio de leakage, mas não são preditores.
-    """
-    people = drivers[KEY].assign(
-        idade_media_condutores=drivers["idade_mid"],
-        idade_veiculo=drivers["idade_veiculo"],
-        pct_condutores_masculinos=(drivers["sexo"] == "Masculino").astype(float).where(drivers["sexo"].notna()) * 100,
-        **{flag: drivers["grupo_veiculo"].eq(family).fillna(False) for flag, family in INVOLVEMENT_FLAGS.items()})
-    per_accident = people.groupby(KEY).agg(
-        n_condutores=("idade_media_condutores", "size"),
-        idade_media_condutores=("idade_media_condutores", "mean"),
-        pct_condutores_masculinos=("pct_condutores_masculinos", "mean"),
-        idade_veiculo_media=("idade_veiculo", "mean"),
-        **{flag: (flag, "max") for flag in INVOLVEMENT_FLAGS})
-    counts = pd.DataFrame({"n_passageiros": passengers.groupby(KEY).size(), "n_peoes": pedestrians.groupby(KEY).size()})
-    return per_accident.join(counts, how="outer").reset_index()     # «outer»: inclui acidentes sem condutor registado
-
-
-# ==================================================================================================
-# 4. Integração: divisão temporal e coordenadas
-# ==================================================================================================
-def add_involvement(accidents, involvement):
-    """Junta as variáveis das pessoas aos acidentes (um para um) sem perder nem duplicar acidentes.
-
-    Sem pessoas registadas, as contagens e os indicadores passam a 0 (zero é aqui um valor observável) e a idade, o
-    sexo e a idade do veículo ficam em falta. `sem_registo_pessoas` assinala esses acidentes.
-    """
-    merged = accidents.merge(involvement, on=KEY, how="left", validate="one_to_one")
-    counts = ["n_condutores", "n_passageiros", "n_peoes"]
-    merged["sem_registo_pessoas"] = merged[counts].isna().all(axis=1)
-    merged[counts] = merged[counts].fillna(0).astype(int)
-    merged[list(INVOLVEMENT_FLAGS)] = merged[list(INVOLVEMENT_FLAGS)].fillna(False).astype(bool)
-    assert len(merged) == len(accidents), "A junção alterou o número de acidentes"
-    return merged
-
-
-def assign_split(accidents, fraction=TRAIN_FRACTION):
-    """Divide os acidentes por data. Devolve (conjunto de cada acidente, data de corte).
-
-    Os primeiros `fraction` acidentes continentais, por ordem cronológica, formam o treino e os restantes o teste.
-    As regiões autónomas ficam «fora do âmbito» (só existem em 2023-2024 e iriam apenas para o teste).
-    """
-    in_scope = ~accidents["regiao_autonoma"]
-    cutoff = accidents.loc[in_scope, "data_hora"].sort_values().iloc[int(in_scope.sum() * fraction) - 1]
-    split = np.where(accidents["data_hora"] <= cutoff, "treino", "teste")
-    return pd.Series(np.where(in_scope, split, "fora do âmbito"), index=accidents.index), cutoff
-
-
-def impute_coordinates(accidents, fit_mask):
-    """Preenche lat/lon em falta com a mediana do concelho, do distrito ou do país (por esta ordem).
-
-    As medianas são calculadas só com as linhas de `fit_mask` (o treino). O que foi imputado fica em `coord_imputada`.
-    Não se usa uma única mediana nacional: criaria um ponto artificial muito denso que o DBSCAN trataria como cluster.
-    """
-    accidents = accidents.copy()
-    known = accidents[fit_mask].dropna(subset=["lat", "lon"])
-    accidents["coord_imputada"] = accidents["lat"].isna() | accidents["lon"].isna()
-    for axis in ("lat", "lon"):
-        for level in ("Concelho", "Distrito"):
-            accidents[axis] = accidents[axis].fillna(accidents[level].map(known.groupby(level)[axis].median()))
-        accidents[axis] = accidents[axis].fillna(known[axis].median())
-    return accidents
-
-
-# ==================================================================================================
-# 5. Seleção de variáveis
-# ==================================================================================================
-def coverage_report(frame, columns, leakage=None):
-    """% de valores informativos de cada variável no treino e no teste, e motivo de exclusão (se houver).
-
-    Critérios por ordem: leakage, cobertura mínima nos dois períodos e deriva máxima entre treino e teste.
-    """
-    train, test = (frame.loc[frame["conjunto"] == s, columns].notna().mean() * 100 for s in ("treino", "teste"))
-    report = pd.DataFrame({"treino": train, "teste": test})
-    report["motivo"] = np.select(
-        [report.index.isin(list(leakage or [])), report[["treino", "teste"]].min(axis=1) < MIN_COVERAGE,
-         (report["treino"] - report["teste"]).abs() > MAX_DRIFT],
-        ["leakage", f"cobertura < {MIN_COVERAGE}%", f"deriva > {MAX_DRIFT} p.p."], default="")
-    report["mantida"] = report["motivo"] == ""
-    return report
+    labels = text.value_counts().index.to_series()                  # por frequência decrescente
+    canonical = labels.groupby(labels.str.casefold()).first()       # grafia mais frequente de cada grupo
+    result = text.str.casefold().map(canonical).replace(aliases or {})
+    return result.mask(result.str.casefold().isin(MISSING_MARKERS))
 
 
 def cramers_v(x, y):
@@ -356,116 +135,333 @@ def cramers_v(x, y):
     return float(np.sqrt(phi2 / min(r - 1, k - 1)))
 
 
-# ==================================================================================================
-# 6. Formatação: matrizes para os algoritmos
-# ==================================================================================================
-def model_frame(df, numeric, categorical):
-    """Colunas do modelo com tipos aceites pelo scikit-learn (numéricas em float, categóricas com NaN clássico)."""
-    categories = df[categorical].astype(object)
-    return df[numeric].astype("float64").join(categories.where(df[categorical].notna(), np.nan))
+def coverage_by_period(frame, columns, periods):
+    """% de valores preenchidos de cada variável em cada período (`periods`: nome → máscara de linhas)."""
+    return pd.DataFrame({name: frame.loc[mask, columns].notna().mean() * 100
+                         for name, mask in periods.items()})
 
 
-def make_preprocessor(numeric, categorical):
-    """Numéricas: mediana + normalização. Categóricas: «Não informado» + one-hot (categorias raras agrupadas).
+# ---------------------------------------------------------------------------
+# 3.2 Limpeza
+# ---------------------------------------------------------------------------
+def validate_tables(tables):
+    """Verifica a integridade das quatro tabelas antes da limpeza.
 
-    A saída é uma matriz esparsa. Deve ser ajustado (`fit`) apenas com o treino; categorias novas no teste são toleradas.
+    Lança erro se houver chaves incompletas, linhas duplicadas, acidentes
+    repetidos ou pessoas sem acidente correspondente: problemas de estrutura
+    corrigem-se na origem, não apagando registos em silêncio.
+    """
+    accident_keys = pd.MultiIndex.from_frame(tables["acidentes"][KEY])
+    rows = []
+    for name, df in tables.items():
+        orphans = 0 if name == "acidentes" else int((~pd.MultiIndex.from_frame(df[KEY]).isin(accident_keys)).sum())
+        rows.append({"Tabela": name, "Registos": len(df),
+                     "Chaves incompletas": int(df[KEY].isna().any(axis=1).sum()),
+                     "Linhas duplicadas": int(df.duplicated().sum()),
+                     "Acidentes repetidos": int(df.duplicated(KEY).sum()) if name == "acidentes" else 0,
+                     "Pessoas sem acidente": orphans})
+    report = pd.DataFrame(rows).set_index("Tabela")
+    if report.drop(columns="Registos").to_numpy().any():
+        raise ValueError(f"Problemas de integridade; inspecionar antes de continuar:\n{report}")
+    return report
+
+
+def _inside_box(lat, lon, box):
+    return lat.between(box[0], box[1]) & lon.between(box[2], box[3])
+
+
+def classify_coordinates(lat, lon):
+    """Classifica cada par de coordenadas GPS (DU 4.3). Devolve (estado, lat, lon).
+
+    - «Válida»: cai dentro de Portugal continental ou das ilhas;
+    - «Longitude sem sinal»: a longitude positiva, com o sinal trocado, cai no
+      continente — o sinal é corrigido;
+    - «Zero (0, 0)», «Ausente» ou «Inválida»: lat/lon ficam a NaN; a imputação
+      é feita mais tarde, apenas com o treino.
+    """
+    valid = _inside_box(lat, lon, MAINLAND_BOX)
+    for box in ISLAND_BOXES:
+        valid |= _inside_box(lat, lon, box)
+    sign_missing = _inside_box(lat, -lon, MAINLAND_BOX)
+
+    state = pd.Series("Inválida", index=lat.index, dtype="object")
+    state[lat.isna() | lon.isna()] = "Ausente"
+    state[(lat == 0) & (lon == 0)] = "Zero (0, 0)"
+    state[sign_missing] = "Longitude sem sinal"
+    state[valid] = "Válida"
+
+    usable = state.isin(["Válida", "Longitude sem sinal"])
+    lat, lon = lat.where(usable), lon.where(~sign_missing, -lon).where(usable)
+    return state, lat, lon
+
+
+def harmonise_victims(raw):
+    """Junta as variantes anuais dos indicadores de vítimas e deriva a gravidade.
+
+    O nome das colunas muda com o ano e, em cada linha, só uma variante está
+    preenchida (verificado abaixo). Devolve as três contagens, a `gravidade`
+    (ordenada) e `grave_ou_mortal`; as linhas sem informação ficam todas a NaN.
+    """
+    victims = pd.DataFrame(index=raw.index)
+    for name, variants in VICTIM_COLUMNS.items():
+        columns = [c for c in variants if c in raw.columns]
+        if not columns:
+            victims[name] = np.nan
+            continue
+        block = raw[columns].apply(pd.to_numeric, errors="coerce")
+        assert block.notna().sum(axis=1).max() <= 1, f"Mais de uma variante preenchida em {name}"
+        victims[name] = block.max(axis=1).astype("float64")   # NaN quando nenhuma variante existe
+
+    known = victims.notna().all(axis=1)
+    severity = np.select([victims["mortos"] > 0, victims["feridos_graves"] > 0, victims["feridos_ligeiros"] > 0],
+                         ["Com mortos", "Com feridos graves", "Só feridos ligeiros"], default="Sem vítimas")
+    victims["gravidade"] = pd.Categorical(severity, categories=SEVERITY_ORDER, ordered=True)
+    victims.loc[~known, "gravidade"] = np.nan
+    victims["grave_ou_mortal"] = ((victims["mortos"] + victims["feridos_graves"]) > 0).where(known)
+    return victims
+
+
+def age_group(df, infer_60_64=False):
+    """Converte os indicadores 0/1 de grupo etário num único rótulo por pessoa.
+
+    As colunas «... Gr.Etario(<grupo>)» (com e sem «SUM», nomes diferentes por
+    ano e por tabela) marcam o grupo da pessoa; o indicador «Não Def.» não
+    conta como informação. Nos condutores de 2010-2022 o grupo 60-64 não tem
+    coluna própria (DU 2.1): os registos sem nenhum indicador ativo pertencem
+    a esse grupo e `infer_60_64=True` atribui-lho.
+
+    Devolve (grupo etário ordenado, indicador de grupo inferido).
+    """
+    indicators = df.filter(regex=r"Gr\.Etario")
+    group = pd.Series(pd.NA, index=df.index, dtype="string")
+    any_indicator = pd.Series(False, index=df.index)
+    for label in [*AGE_ORDER, "Não Def."]:
+        columns = [c for c in indicators.columns if f"({label})" in c]
+        if not columns:
+            continue
+        active = indicators[columns].fillna(0).sum(axis=1) > 0
+        any_indicator |= active
+        if label != "Não Def.":
+            group[active] = label
+
+    inferred = (~any_indicator) & infer_60_64
+    group = group.mask(inferred, "60-64")
+    ordered = pd.Categorical(group, categories=AGE_ORDER, ordered=True)
+    return ordered, inferred.to_numpy()
+
+
+def vehicle_family(category):
+    """Agrupa as 17 categorias de veículo em cinco famílias estáveis."""
+    text = category.astype("string").str.casefold()
+    family = pd.Series(pd.NA, index=category.index, dtype="string")
+    for name, pattern in VEHICLE_FAMILIES.items():
+        family[text.str.contains(pattern, na=False)] = name
+    return family
+
+
+def clean_accidents(raw):
+    """Limpa a tabela de acidentes (uma linha por acidente).
+
+    Devolve (tabela limpa, linhas excluídas). As linhas com campos deslocados
+    (`Dia` == «Arruamento») ou sem data interpretável são excluídas e
+    devolvidas para inspeção.
+    """
+    stamp = pd.to_datetime(raw["Datahora"].astype("string").str.strip(),
+                           format="%Y:%m:%d %H:%M:%S", errors="coerce")
+    excluded = raw["Dia"].astype("string").eq("Arruamento") | stamp.isna()
+
+    acc = raw[KEY].copy()
+    acc["data_hora"] = stamp
+    acc["ano"], acc["mes"], acc["dia_semana"], acc["hora"] = (
+        stamp.dt.year, stamp.dt.month, stamp.dt.dayofweek, stamp.dt.hour)
+    acc["vel_local"] = to_number(raw["Velocidade local"])
+    acc["vel_geral"] = to_number(raw["Velocidade geral"])
+    acc["km"] = to_number(raw["Km"]).where(lambda s: s.between(KM_MIN, KM_MAX))
+    acc["estado_coord"], acc["lat"], acc["lon"] = classify_coordinates(
+        to_number(raw["Latitude GPS"]), to_number(raw["Longitude GPS"]))
+    acc = acc.join(harmonise_victims(raw))
+    for column in ACCIDENT_CATEGORY_COLUMNS:
+        acc[column] = clean_labels(raw[column], LABEL_ALIASES.get(column))
+    acc["regiao_autonoma"] = acc["Distrito"].str.startswith("Ilha", na=False)
+    return acc[~excluded].reset_index(drop=True), raw.loc[excluded, KEY + ["Datahora"]]
+
+
+def clean_drivers(raw):
+    """Limpa a tabela de condutores (um registo por condutor).
+
+    Harmoniza a lesão, o sexo, o grupo etário (com a recuperação do 60-64), a
+    família do veículo e as restantes variáveis categóricas do condutor e do
+    veículo.
+    """
+    group, inferred = age_group(raw, infer_60_64=True)
+    out = raw[KEY].copy()
+    out["lesao"] = pd.Categorical(clean_labels(raw["Lesões a 30 dias"]), categories=INJURY_ORDER, ordered=True)
+    out["sexo"] = clean_labels(raw["Sexo"])
+    out["grupo_etario"], out["idade_inferida"] = group, inferred
+    out["idade_mid"] = out["grupo_etario"].astype("string").map(AGE_MIDPOINT).astype("float64")
+    out["grupo_veiculo"] = vehicle_family(raw["Categoria Veículos"])
+    vehicle_year = to_number(raw["Ano matricula"])
+    out["idade_veiculo"] = raw["Year_File"] - vehicle_year.where(
+        vehicle_year.between(VEHICLE_YEAR_MIN, raw["Year_File"]))
+    for column in DRIVER_CATEGORY_COLUMNS:
+        out[column] = clean_labels(raw[column])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 3.3 Construção de variáveis
+# ---------------------------------------------------------------------------
+def add_time_features(accidents):
+    """Hora, mês e dia da semana em forma cíclica (23h está perto das 0h) e indicador de fim de semana.
+
+    O ano fica de fora: com a divisão temporal, o teste só contém anos que o
+    treino nunca viu.
+    """
+    accidents = accidents.copy()
+    cycles = [("hora", accidents["hora"], 24),
+              ("mes", accidents["mes"] - 1, 12),
+              ("dia_semana", accidents["dia_semana"], 7)]
+    for name, values, period in cycles:
+        accidents[f"{name}_sin"] = np.sin(2 * np.pi * values / period)
+        accidents[f"{name}_cos"] = np.cos(2 * np.pi * values / period)
+    accidents["fim_de_semana"] = (accidents["dia_semana"] >= 5).astype(float)
+    return accidents
+
+
+def involvement_features(drivers, passengers, pedestrians):
+    """Resume, por acidente, quem esteve envolvido — sem usar lesões (evita leakage).
+
+    Agrega os condutores por acidente (número, idade média, % de homens, idade
+    média do veículo e presença de cada família de veículo) e junta as
+    contagens de passageiros e peões. Acidentes sem condutores registados
+    ficam com contagens a zero e idades em falta; condutores sem categoria de
+    veículo não contam para as presenças (sem evidência de envolvimento).
+    Devolve uma linha por acidente com pelo menos uma pessoa registada.
+    """
+    per_driver = drivers[KEY].copy()
+    per_driver["idade"] = drivers["idade_mid"]
+    per_driver["idade_veiculo"] = drivers["idade_veiculo"]
+    per_driver["masculino"] = (drivers["sexo"] == "Masculino").astype(float).where(
+        drivers["sexo"].notna()) * 100
+    for flag, family in INVOLVEMENT_FLAGS.items():
+        per_driver[flag] = (drivers["grupo_veiculo"] == family).fillna(False)
+
+    by_accident = per_driver.groupby(KEY).agg(
+        n_condutores=("idade", "size"),
+        idade_media_condutores=("idade", "mean"),
+        pct_condutores_masculinos=("masculino", "mean"),
+        idade_veiculo_media=("idade_veiculo", "mean"),
+        envolve_motociclo=("envolve_motociclo", "max"),
+        envolve_velocipede=("envolve_velocipede", "max"),
+        envolve_pesado=("envolve_pesado", "max"),
+    ).reset_index()
+
+    # contagens de passageiros e peões; inclui acidentes sem condutor registado
+    everyone = pd.concat([drivers[KEY], passengers[KEY], pedestrians[KEY]]).drop_duplicates()
+    counts = pd.DataFrame({"n_passageiros": passengers.groupby(KEY).size(),
+                           "n_peoes": pedestrians.groupby(KEY).size()}).reset_index()
+    out = by_accident.merge(everyone, on=KEY, how="outer").merge(counts, on=KEY, how="left")
+
+    for column in ["n_condutores", "n_passageiros", "n_peoes"]:
+        out[column] = out[column].fillna(0).astype(int)
+    for flag in INVOLVEMENT_FLAGS:
+        out[flag] = out[flag].astype("boolean").fillna(False).astype(bool)
+    return out.sort_values(KEY).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# 3.5 Formatação: âmbito, divisão temporal e coordenadas
+# ---------------------------------------------------------------------------
+def assign_split(accidents, fraction=TRAIN_FRACTION):
+    """Divide os acidentes por data: os primeiros `fraction`, por ordem
+    cronológica, formam o treino; os restantes, o teste (exigência do enunciado).
+
+    As regiões autónomas só existem em 2023-2024 e ficariam todas no teste:
+    saem do âmbito da modelação (ficam na tabela limpa, marcadas como
+    «fora do âmbito»). Devolve (conjunto de cada acidente, data de corte).
+    """
+    in_scope = ~accidents["regiao_autonoma"]
+    cutoff = accidents.loc[in_scope, "data_hora"].sort_values().iloc[int(in_scope.sum() * fraction) - 1]
+    split = np.where(accidents["data_hora"] <= cutoff, "treino", "teste")
+    split = np.where(in_scope, split, "fora do âmbito")
+    return pd.Series(split, index=accidents.index), cutoff
+
+
+def fit_geo_centroids(train):
+    """Mediana das coordenadas por concelho, por distrito e global — só com o treino."""
+    valid = train.dropna(subset=["lat", "lon"])
+    return {"Concelho": valid.groupby("Concelho")[["lat", "lon"]].median(),
+            "Distrito": valid.groupby("Distrito")[["lat", "lon"]].median(),
+            "global": valid[["lat", "lon"]].median()}
+
+
+def impute_coordinates(accidents, centroids):
+    """Preenche as coordenadas em falta: pelo concelho, depois pelo distrito,
+    por fim pelo centro do país. O que foi imputado fica assinalado em
+    `coord_imputada` (não é usado como preditor: indica o período, não o acidente).
+    """
+    accidents = accidents.copy()
+    accidents["coord_imputada"] = accidents["lat"].isna() | accidents["lon"].isna()
+    for axis in ["lat", "lon"]:
+        accidents[axis] = accidents[axis].fillna(accidents["Concelho"].map(centroids["Concelho"][axis]))
+        accidents[axis] = accidents[axis].fillna(accidents["Distrito"].map(centroids["Distrito"][axis]))
+        accidents[axis] = accidents[axis].fillna(centroids["global"][axis])
+    return accidents
+
+
+# ---------------------------------------------------------------------------
+# 3.5 Formatação: pré-processamento e tarefas supervisionadas
+# ---------------------------------------------------------------------------
+def model_frame(frame, numeric, categorical, mask=None):
+    """Colunas do modelo com tipos aceites pelo scikit-learn: numéricas em
+    float e categóricas em objeto, com np.nan nos valores em falta.
+
+    Com `mask`, devolve apenas as linhas indicadas.
+    """
+    if mask is not None:
+        frame = frame.loc[mask, numeric + categorical]
+    categories = frame[categorical].astype(object).where(frame[categorical].notna(), np.nan)
+    return frame[numeric].astype("float64").join(categories)
+
+
+def make_preprocessor(numeric, categorical, min_frequency=MIN_CATEGORY_FREQUENCY):
+    """Pré-processador comum às experiências.
+
+    Numéricas: imputação pela mediana e normalização. Categóricas: valor
+    «Não informado» e one-hot, com as categorias raras agrupadas e as
+    desconhecidas no teste toleradas. A saída é sempre esparsa (o one-hot
+    domina) e o ajuste (fit) faz-se apenas com o treino.
     """
     numeric_steps = make_pipeline(SimpleImputer(strategy="median"), StandardScaler())
     categorical_steps = make_pipeline(
         SimpleImputer(strategy="constant", fill_value="Não informado"),
-        OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=MIN_CATEGORY_FREQUENCY))
-    return ColumnTransformer([("num", numeric_steps, numeric), ("cat", categorical_steps, categorical)],
+        OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=min_frequency))
+    return ColumnTransformer([("numéricas", numeric_steps, numeric),
+                              ("categóricas", categorical_steps, categorical)],
                              sparse_threshold=1.0, verbose_feature_names_out=False)
 
 
-@dataclass
-class Task:
-    """Um conjunto de dados pronto para modelar: tabela legível, matrizes de treino/teste e pré-processador.
+def build_task(frame, numeric, categorical):
+    """Ajusta o pré-processador de uma tarefa supervisionada apenas com o treino.
 
-    As linhas de `frame` estão ordenadas por data; as de `X_train` e `X_test` seguem a mesma ordem.
+    `frame` tem de ter `conjunto` («treino»/«teste») e estar ordenado por
+    data, com o treino a terminar antes de o teste começar. Devolve
+    (pré-processador, X de treino, X de teste); o target fica no frame.
     """
-    name: str
-    frame: pd.DataFrame
-    numeric: list
-    categorical: list
-    preprocessor: ColumnTransformer
-    X_train: sparse.csr_matrix
-    X_test: sparse.csr_matrix
-    target: str = None
-
-    @property
-    def train(self):
-        return self.frame[self.frame["conjunto"] == "treino"]
-
-    @property
-    def test(self):
-        return self.frame[self.frame["conjunto"] == "teste"]
-
-    @property
-    def y_train(self):
-        return self.train[self.target]
-
-    @property
-    def y_test(self):
-        return self.test[self.target]
-
-    @property
-    def X_all(self):
-        return sparse.vstack([self.X_train, self.X_test], format="csr")
-
-    @property
-    def feature_names(self):
-        return self.preprocessor.get_feature_names_out().tolist()
-
-    def test_features(self):
-        """Variáveis do teste antes de codificar: ponto de partida para simular perdas e voltar a transformar."""
-        return model_frame(self.test, self.numeric, self.categorical)
+    is_train = frame["conjunto"] == "treino"
+    X_train = model_frame(frame, numeric, categorical, is_train)
+    preprocessor = make_preprocessor(numeric, categorical).fit(X_train)
+    X_test = model_frame(frame, numeric, categorical, ~is_train)
+    return preprocessor, preprocessor.transform(X_train), preprocessor.transform(X_test)
 
 
-def build_task(name, frame, numeric, categorical, target=None):
-    """Ordena por data, ajusta o pré-processador só com o treino e transforma treino e teste.
-
-    `frame` tem de ter `data_hora` e `conjunto` («treino» ou «teste»).
-    """
-    frame = frame.sort_values("data_hora", kind="stable").reset_index(drop=True)
-    is_train = (frame["conjunto"] == "treino").to_numpy()
-    features = model_frame(frame, numeric, categorical)
-    preprocessor = make_preprocessor(numeric, categorical).fit(features[is_train])
-    X_train = sparse.csr_matrix(preprocessor.transform(features[is_train]))
-    X_test = sparse.csr_matrix(preprocessor.transform(features[~is_train]))
-    return Task(name, frame, list(numeric), list(categorical), preprocessor, X_train, X_test, target)
-
-
-def save_task(task, directory):
-    """Guarda a tabela (Parquet), as matrizes (.npz), o pré-processador e a configuração em `directory/<nome>/`."""
-    folder = Path(directory) / task.name
-    folder.mkdir(parents=True, exist_ok=True)
-    task.frame.to_parquet(folder / "dados.parquet", index=False, compression="zstd")
-    sparse.save_npz(folder / "X_treino.npz", task.X_train)
-    sparse.save_npz(folder / "X_teste.npz", task.X_test)
-    joblib.dump(task.preprocessor, folder / "preprocessador.joblib", compress=3)
-    config = {"target": task.target, "numeric": task.numeric, "categorical": task.categorical, "features": task.feature_names}
-    (folder / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=1), encoding="utf-8")
-    return folder
-
-
-def load_task(name, directory):
-    """Lê uma tarefa guardada por `save_task` (usado na fase de Modeling)."""
-    folder = Path(directory) / name
-    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
-    return Task(name, pd.read_parquet(folder / "dados.parquet"), config["numeric"], config["categorical"],
-                joblib.load(folder / "preprocessador.joblib"), sparse.load_npz(folder / "X_treino.npz").tocsr(),
-                sparse.load_npz(folder / "X_teste.npz").tocsr(), config["target"])
-
-
-# ==================================================================================================
-# 7. Perda de informação simulada (aplicada na fase de Modeling às variáveis explicativas do teste)
-# ==================================================================================================
 def simulate_missingness(X, rate, groups=None, seed=RANDOM_STATE):
-    """Oculta valores de X (cópia). Sem `groups`: cada célula com probabilidade `rate` (MCAR).
+    """Oculta valores de X (cópia) para simular perda de dados (pergunta 8).
 
-    Com `groups` (lista de listas de variáveis relacionadas): em cada linha sorteada (probabilidade `rate`) oculta
-    um grupo inteiro de uma só vez, imitando perdas em que variáveis relacionadas faltam em conjunto.
+    Sem `groups`, cada célula desaparece com probabilidade `rate` (MCAR). Com
+    `groups` (listas de variáveis relacionadas), numa fração `rate` das linhas
+    oculta-se um grupo inteiro de uma só vez — imita a situação real em que
+    variáveis relacionadas faltam em conjunto.
     """
     rng = np.random.default_rng(seed)
     if groups is None:
